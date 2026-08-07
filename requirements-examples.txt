@@ -5,3 +5,6 @@ numpy
 tensorboard
 torch
 tqdm
+optuna
+plotly
+scikit-learn

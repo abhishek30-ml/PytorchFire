@@ -1,7 +1,8 @@
 import torch
 from einops import repeat, reduce
 from torch import nn
-
+import matplotlib.pyplot as plt
+from torch.utils.checkpoint import checkpoint
 DEFAULT_SIZE = 500
 
 
@@ -176,6 +177,7 @@ class WildfireModel(nn.Module):
     wind_towards_direction: torch.Tensor
     slope: torch.Tensor
     initial_ignition: torch.Tensor
+    #firebreak: torch.Tensor
     state: torch.Tensor
     accumulator: torch.Tensor
     accumulator_mask: torch.Tensor
@@ -255,6 +257,7 @@ class WildfireModel(nn.Module):
         self.register_buffer('slope', env_data.get('slope', repeat(torch.zeros_like(self.p_veg), 'h w -> h w 3 3')))
         self.register_buffer('initial_ignition',
                              env_data.get('initial_ignition', torch.zeros_like(self.p_veg, dtype=torch.bool)))
+        #self.register_buffer('firebreak', env_data.get('firebreak', repeat(torch.zeros_like(self.p_veg), 'h w -> 2 h w')))
         self.register_buffer('state', self._initialize_state(self.initial_ignition))
         if self.training:
             self.register_buffer('accumulator', self._initialize_accumulator(self.initial_ignition))
@@ -284,6 +287,7 @@ class WildfireModel(nn.Module):
                 self.p_veg.shape == self.p_den.shape == self.wind_velocity.shape == self.wind_towards_direction.shape == self.initial_ignition.shape)
         assert self.slope.shape == (*self.p_veg.shape, 3, 3)
         assert self.state.shape == (2, *self.p_veg.shape)
+        #assert self.firebreak.shape == (2, *self.p_veg.shape)
         assert (
                 self.a.device == self.p_h.device == self.c_1.device == self.c_2.device == self.p_continue.device == self.p_veg.device == self.p_den.device == self.wind_velocity.device == self.wind_towards_direction.device == self.slope.device == self.initial_ignition.device == self.state.device)
         assert self.initial_ignition.dtype == self.state.dtype == torch.bool
@@ -357,11 +361,13 @@ class WildfireModel(nn.Module):
         if self.training:
             self.accumulator = self.accumulator.detach().clone().requires_grad_(True)
 
-    def p_ignite(self) -> torch.Tensor:
+    def p_ignite(self, firebreak) -> torch.Tensor:
         """
         Calculate the probability of a cell igniting by its neighbors.
 
         The returned tensor is connected to the computation graph, and it can be used for back-propagation.
+
+        firebreak is a class that manages multiple breaks
 
         Returns:
             The probability of a cell igniting by its neighbors.
@@ -405,9 +411,16 @@ class WildfireModel(nn.Module):
         p_out[1:, 1:, 2, 2] = torch.where(burning[:-1, :-1], p_propagate[1:, 1:, 2, 2], 0)
         p_out = 1 - reduce(1 - p_out, 'h w c1 c2 -> h w', 'prod', c1=3, c2=3)
 
+        
+        #fb = firebreak.get_break(action_step)
+        # To decay the temporary firebreak
+        #firebreak.break_counter[(p_out > 0) & (fb > 0)] += 1
+        
+        p_out = p_out*(1-firebreak)
+
         return p_out
 
-    def compute(self, attach: bool = False):
+    def compute(self, firebreak, attach: bool = False):
         """
         Compute the next state of the cells.
 
@@ -420,7 +433,7 @@ class WildfireModel(nn.Module):
         new_state = self.state.clone()
         new_burning, new_burned = new_state
 
-        p_ignite = self.p_ignite()
+        p_ignite = self.p_ignite(firebreak)
         rand_propagate, rand_continue = torch.rand_like(p_ignite), torch.rand_like(p_ignite)
 
         # burnable cells have p_burn probability to become burning
@@ -444,3 +457,285 @@ class WildfireModel(nn.Module):
         new_burned[will_burn_out_mask] = True
 
         self.state = new_state
+
+        return p_ignite
+
+
+class FireBreakClass(nn.Module):
+    cx: nn.Parameter
+    cy: nn.Parameter
+    angle: nn.Parameter
+    length: nn.Parameter
+    width: nn.Parameter
+    efficiency: torch.Tensor
+    decay: torch.Tensor
+
+    def __init__(self, params: dict = None):
+        super(FireBreakClass, self).__init__()
+
+        self.register_parameter('cx', nn.Parameter(params.get('cx', torch.tensor(300.0))))
+        self.register_parameter('cy', nn.Parameter(params.get('cy', torch.tensor(400.0))))
+        self.register_parameter('angle', nn.Parameter(params.get('angle', torch.tensor(90.0))))
+        self.register_parameter('length', nn.Parameter(params.get('length', torch.tensor(30.0)), requires_grad=False))
+        self.register_parameter('width', nn.Parameter(params.get('width', torch.tensor(3.0)), requires_grad=False))
+
+        self.register_buffer('efficiency', params.get('efficiency', torch.tensor(1.0)))
+        self.register_buffer('decay', params.get('decay', torch.tensor(0.05)))
+
+   
+    def forward(self, break_counter, H, W, device, cx_offset=0, cy_offset=0, angle_offset=0):
+        '''
+        Add a firebreak spread in a Gaussian spread on a line of given length and center (cx,cy) 
+        and std dev given by the width of the line. 
+        '''
+
+        angle = torch.deg2rad((self.angle)*180 + angle_offset)
+        x0 = (self.cy)*W + cy_offset
+        y0 = (self.cx)*H + cx_offset
+
+        # line endpoints
+        x1 = x0 - (self.length/2) * torch.cos(angle)
+        y1 = y0 + (self.length/2) * torch.sin(angle)
+        x2 = x0 + (self.length/2) * torch.cos(angle)
+        y2 = y0 - (self.length/2) * torch.sin(angle)
+
+        '''
+        grid_y, grid_x = torch.meshgrid(
+            torch.arange(H, dtype=torch.float32, device=device),
+            torch.arange(W, dtype=torch.float32, device=device),
+            indexing='ij'
+        )
+
+        # vector from start point to each pixel
+        px = grid_x - x1
+        py = grid_y - y1
+
+        dx = x2 - x1
+        dy = y2 - y1
+
+        # projection factor
+        t = (px*dx + py*dy) / (dx*dx + dy*dy + 1e-6)
+        t = torch.clamp(t, 0, 1)
+
+        # projection of any point on the given line (closest point on the line segment to the grid point)
+        proj_x = x1 + t*dx
+        proj_y = y1 + t*dy
+
+        # minimum distance of any grid point to the line
+        dist = torch.sqrt((grid_x - proj_x)**2 + (grid_y - proj_y)**2 + 1e-6)
+
+        # Gaussian spread and time decay
+        gaussian_spread = torch.exp(-dist**2 / (2*(self.width/2)**2))
+        fire_decay = torch.exp(-self.decay*break_counter)
+
+        firebreak = self.efficiency * gaussian_spread * fire_decay
+
+        #firebreak1 = torch.where(firebreak0>self.efficiency*0.6, self.decay, 0)
+        #firebreak = torch.stack([firebreak0, firebreak1], dim=0)
+        '''
+        
+
+        # --------------------------------------------------
+        # Create local bounding box around the firebreak
+        # --------------------------------------------------
+
+        # Gaussian becomes negligible after ~3 sigma
+        margin = 3 * self.width
+
+        xmin = torch.clamp(
+            torch.floor(torch.min(torch.stack([x1,x2])) - margin),
+            0,
+            W-1
+        ).long()
+
+        xmax = torch.clamp(
+            torch.ceil(torch.max(torch.stack([x1,x2])) + margin),
+            0,
+            W-1
+        ).long()
+
+        ymin = torch.clamp(
+            torch.floor(torch.min(torch.stack([y1,y2])) - margin),
+            0,
+            H-1
+        ).long()
+
+        ymax = torch.clamp(
+            torch.ceil(torch.max(torch.stack([y1,y2])) + margin),
+            0,
+            H-1
+        ).long()
+
+
+        # Local grid only
+        grid_y, grid_x = torch.meshgrid(
+            torch.arange(
+                ymin,
+                ymax + 1,
+                device=device,
+                dtype=torch.float32
+            ),
+            torch.arange(
+                xmin,
+                xmax + 1,
+                device=device,
+                dtype=torch.float32
+            ),
+            indexing='ij'
+        )
+
+        # --------------------------------------------------
+        # Distance from local pixels to line
+        # --------------------------------------------------
+
+        px = grid_x - x1
+        py = grid_y - y1
+
+        dx = x2 - x1
+        dy = y2 - y1
+
+        t = (
+            px * dx +
+            py * dy
+        ) / (dx*dx + dy*dy + 1e-6)
+
+        t = torch.clamp(t, 0, 1)
+
+        proj_x = x1 + t * dx
+        proj_y = y1 + t * dy
+
+        dist = torch.sqrt(
+            (grid_x-proj_x)**2 +
+            (grid_y-proj_y)**2 +
+            1e-6
+        )
+
+
+        # --------------------------------------------------
+        # Gaussian firebreak only in local region
+        # --------------------------------------------------
+        gaussian_local = torch.exp(
+            -dist**2 /
+            (2*(self.width/2)**2)
+        )
+
+        fire_decay = torch.exp(
+            -self.decay * break_counter
+        )
+
+        # Only local decay region
+        decay_local = fire_decay[
+            ymin:ymax+1,
+            xmin:xmax+1
+        ]
+
+        firebreak_local = (
+            self.efficiency *
+            gaussian_local *
+            decay_local
+        )
+
+
+        # --------------------------------------------------
+        # Scatter back to full grid
+        # --------------------------------------------------
+
+        firebreak = torch.zeros(
+            H,
+            W,
+            device=device,
+            dtype=firebreak_local.dtype
+        )
+
+        firebreak[
+            ymin:ymax+1,
+            xmin:xmax+1
+        ] = firebreak_local
+
+        return firebreak
+
+class ManageFirebreak(nn.Module):
+    def __init__(self, H, W, device):
+        super().__init__()
+        self.H = H
+        self.W = W
+        self.device = device
+        self.break_counter = torch.zeros(self.H, self.W, dtype=torch.float32, device=self.device)
+        self.breaks = nn.ModuleList()
+
+    def reset(self):
+        #self.breaks = nn.ModuleList()
+        self.break_counter = torch.zeros(self.H, self.W, dtype=torch.float32, device=self.device)
+
+    def add_break(self, params):
+        if params != None:
+            self.breaks.append(FireBreakClass(params))
+    
+    def get_break(self, action_step, offset_loc=0, cx_offset=0, cy_offset=0, angle_offset=0):
+        '''
+        action_step = 0 is all zeros
+        action_step = 1 is 1st break
+        '''
+        if action_step == 0:
+            return torch.zeros(self.H, self.W, dtype=torch.float32, device=self.device)
+
+        #outputs = [fb(self.break_counter, self.H, self.W, self.device, cx_offset, cy_offset, angle_offset) for fb in self.breaks[:action_step]]
+        outputs = []
+        for i, fb in enumerate(self.breaks[:action_step]):
+
+            if i == offset_loc - 1:
+                # Only perturb the current break
+                output = fb(
+                        self.break_counter,
+                        self.H,
+                        self.W,
+                        self.device,
+                        cx_offset,
+                        cy_offset,
+                        angle_offset,
+                        )
+            else:
+                # Previous breaks stay fixed
+                output = fb(
+                        self.break_counter,
+                        self.H,
+                        self.W,
+                        self.device,
+                        0,
+                        0,
+                        0,
+                        )
+            outputs.append(output)
+        
+
+        fb = torch.stack(outputs, dim=0).sum(dim=0)  # sum over breaks
+        fb = torch.clamp(fb, 0, 1)
+        return fb
+
+    def get_break2(self, action_step, offset_loc=0, cx_offset=0, cy_offset=0, angle_offset=0):
+            '''
+            action_step = 0 is all zeros
+            action_step = 1 is 1st break
+            '''
+            if action_step == 0:
+                return torch.zeros(self.H, self.W, dtype=torch.float32, device=self.device)
+    
+            #outputs = [fb(self.break_counter, self.H, self.W, self.device, cx_offset, cy_offset, angle_offset) for fb in self.breaks[:action_step]]
+            outputs = []
+            for i, fb in enumerate(self.breaks[:action_step]):
+    
+                output = fb(
+                        self.break_counter,
+                        self.H,
+                        self.W,
+                        self.device,
+                        cx_offset,
+                        cy_offset,
+                        angle_offset,
+                        )
+                outputs.append(output)
+            
+    
+            fb = torch.stack(outputs, dim=0).sum(dim=0)  # sum over breaks
+            fb = torch.clamp(fb, 0, 1)
+            return fb
